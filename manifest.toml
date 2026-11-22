@@ -1,0 +1,11 @@
+# M6 sample: the polled IMU (BMI270) and RTC (RX8130) APIs. No permissions:
+# both are shared system sensors. No interrupts and no alarms (they cut power).
+id          = "com.tab5os.motion"
+name        = "Level"
+version     = "1.0.0"
+entry       = "main.lua"
+memory_mb   = 1
+
+[[commands]]
+id    = "selfcheck"
+title = "Level: self-check"

@@ -1,48 +1,385 @@
--- Level: a bubble level from the IMU at 10 Hz, plus the RTC's time and the
--- boot wake flags.
+-- Level: a bubble level (lying flat) and an inclinometer (standing on an
+-- edge), drawn on a ui.canvas from the IMU at 30 Hz.
+--
+-- Keys: C set zero here, X clear the zero, U units (° / % / mm/m), M mode
+-- (auto / surface / edge), Space hold the reading, B beep when level.
 local ui    = require "tb.ui"
 local imu   = require "tb.imu"
 local rtc   = require "tb.rtc"
 local timer = require "tb.timer"
+local kv    = require "tb.kv"
+local sys   = require "tb.sys"
+local power = require "tb.power"
+local audio = require "tb.audio"
 local check = require "selfcheck"
 
-local s = ui.state{ tilt = "--", detail = "", clock = "", wake = "" }
+local sin, cos, atan, sqrt, abs, rad, deg, floor = math.sin, math.cos, math.atan, math.sqrt, math.abs, math.rad,
+                                                    math.deg, math.floor
+local function clamp(v, lo, hi) return v < lo and lo or (v > hi and hi or v) end
 
-local function bubble(x, y)
-  -- 21 columns: the bubble moves away from the low side, 0.5 g = full scale.
-  local col = math.max(0, math.min(20, math.floor(10 - x * 20 + 0.5)))
-  return string.rep("-", col) .. "o" .. string.rep("-", 20 - col)
+local LEVEL_DEG = 0.25            -- "level" (green, beep) within this
+local FULL_DEG = 10               -- bullseye full scale
+local TUBE_DEG = 8                -- tube vial full scale
+
+local st = {
+  mode = kv.get("mode", "auto"),          -- auto | surface | edge
+  units = kv.get("units", "deg"),         -- deg | pct | mmm
+  beep = kv.get("beep", false),
+  cal_x = kv.get("cal_x", 0), cal_y = kv.get("cal_y", 0), cal_e = kv.get("cal_e", 0),
+  hold = false,
+  shown = "surface",                      -- what auto picked
+  err = nil,
+}
+frames, samples = 0, 0                    -- globals: read with `eval`
+
+-- Filtered gravity in screen axes: x right, y down, z out of the glass.
+local g = { x = 0, y = 0, z = 1, n = 0 }
+local rot180 = ui.rotation() == 180
+local info = { g = 1, temp = nil, orientation = "" }
+
+-- Chip axes, checked on the glass (2026-11-28: lifting the right edge or the
+-- top edge moves the bubble toward it): +y points at the screen's right edge,
+-- +x at its top edge, +z into the glass (flat on its back the BMI270 reads
+-- -1 g on z). The accelerometer reads "up", which leans toward a raised edge.
+-- Low-pass with a 0.13 s time constant, whatever the frame rate (the IMU has
+-- a new sample every 20 ms; frames come at up to 60 Hz).
+local TAU = 0.134
+local function sample(dt)
+  local x, y, z = imu.accel()
+  if not x then st.err = "IMU: " .. tostring(y); return false end
+  st.err = nil
+  local sx, sy, sz = y, -x, -z
+  if rot180 then sx, sy = -sx, -sy end
+  if g.n == 0 then g.x, g.y, g.z = sx, sy, sz
+  else
+    local a = 1 - math.exp(-(dt or 0.033) / TAU)
+    g.x, g.y, g.z = g.x + a * (sx - g.x), g.y + a * (sy - g.y), g.z + a * (sz - g.z)
+  end
+  g.n = g.n + 1
+  samples = samples + 1
+  return true
 end
 
-local function update()
-  local r, err = imu.read()
-  if not r then s.tilt = "IMU: " .. err return end
-  local tilt = math.deg(math.acos(math.min(1, math.abs(r.z) / r.g)))
-  s.tilt = string.format("%4.1f°  %s", tilt, bubble(r.x, r.y))
-  s.detail = string.format("x %+.3f  y %+.3f  z %+.3f g   |g| %.3f   %s   %s", r.x, r.y, r.z, r.g, r.orientation,
-                           r.temp and string.format("%.1f °C", r.temp) or "")
+-- ---- readings -----------------------------------------------------------------------------
+
+local reading = {}      -- what is drawn (frozen while held)
+
+local function compute()
+  local mag = sqrt(g.x * g.x + g.y * g.y + g.z * g.z)
+  if mag < 0.05 then mag = 1 end
+  local nz = g.z / mag
+  -- auto: surface below ~40° of tilt, edge past ~50°
+  if st.mode == "auto" then
+    if abs(nz) > 0.77 then st.shown = "surface" elseif abs(nz) < 0.64 then st.shown = "edge" end
+  else
+    st.shown = st.mode
+  end
+  local r = { mode = st.shown }
+  if st.shown == "surface" then
+    -- The up vector leans toward the high side: so does the bubble.
+    local z = abs(g.z) > 0.05 and abs(g.z) or 0.05
+    r.x = deg(atan(g.x, z)) - st.cal_x
+    r.y = deg(atan(g.y, z)) - st.cal_y
+    local tx, ty = math.tan(rad(r.x)), math.tan(rad(r.y))
+    r.tilt = deg(atan(sqrt(tx * tx + ty * ty)))
+    r.level = r.tilt < LEVEL_DEG
+  else
+    -- Rotation in the screen plane, against the nearest multiple of 90°.
+    local phi = deg(atan(g.x, -g.y))
+    local ref = floor(phi / 90 + 0.5) * 90
+    r.ref = ref % 360
+    r.dev = phi - ref - st.cal_e
+    r.ux, r.uy = g.x / mag, g.y / mag
+    r.tilt = abs(r.dev)
+    r.level = r.tilt < LEVEL_DEG
+  end
+  return r
 end
 
-local function update_clock()
-  local t, err = rtc.time()
-  s.clock = t and string.format("RTC %04d-%02d-%02d %02d:%02d:%02d UTC", t.year, t.month, t.day, t.hour, t.min, t.sec)
-            or ("RTC: " .. err)
+-- deg -> text in the current units
+local function fmt(a, signed)
+  local u = st.units
+  local v, s
+  if u == "pct" then v = math.tan(rad(a)) * 100; s = "%"
+  elseif u == "mmm" then v = math.tan(rad(a)) * 1000; s = ""
+  else v = a; s = "°" end
+  if abs(v) < 0.05 then v = 0 end
+  local digits = (u == "mmm" and abs(v) >= 100) and "%.0f" or "%.1f"
+  local t = string.format(digits, signed and v or abs(v))
+  if signed and v > 0 then t = "+" .. t end
+  return t .. s
+end
+local UNIT_NAME = { deg = "degrees", pct = "percent slope", mmm = "mm per metre" }
+
+local function state_col(r)
+  if r.level then return "ok" end
+  if r.tilt < 2 then return "warn" end
+  return "accent"
 end
 
-local w = rtc.wake()
-s.wake = string.format("Boot %d: reset reason %d%s%s%s", w.boot_count, w.reset_reason,
-                       w.alarm and ", RTC alarm" or "", w.timer and ", RTC timer" or "",
-                       w.voltage_low and ", RTC lost time" or "")
+-- ---- drawing ----------------------------------------------------------------------------------
+
+local static = { key = nil }            -- cached ticks and rings for the current layout
+
+local function bubble(c, x, y, r, colour)
+  c:alpha(0.9):fill_circle(x, y, r, colour)
+  c:alpha(0.35):fill_circle(x - r * 0.3, y - r * 0.35, r * 0.35, "#ffffff")
+  c:alpha(1):circle(x, y, r, colour, 2)
+end
+
+-- A horizontal tube vial: bubble at a (deg), full scale TUBE_DEG.
+local function tube(c, x, y, w, h, a, colour)
+  c:fill_rect(x, y, w, h, "surface2", h // 2)
+  c:rect(x, y, w, h, "border", 2, h // 2)
+  local cx = x + w / 2
+  c:line(cx - h * 0.9, y + 4, cx - h * 0.9, y + h - 4, "dim", 2)
+  c:line(cx + h * 0.9, y + 4, cx + h * 0.9, y + h - 4, "dim", 2)
+  local travel = w / 2 - h * 0.75
+  local bx = cx + clamp(a / TUBE_DEG, -1, 1) * travel
+  c:alpha(0.9):fill_rect(bx - h * 0.7, y + 4, h * 1.4, h - 8, colour, (h - 8) // 2)
+  c:alpha(0.35):fill_rect(bx - h * 0.5, y + 7, h * 0.7, (h - 8) * 0.3, "#ffffff", 4)
+  c:alpha(1)
+end
+
+local function surface_static(c, cx, cy, R)
+  c:fill_circle(cx, cy, R, "surface")
+  for _, d in ipairs{ 2, 5 } do
+    c:circle(cx, cy, R * d / FULL_DEG, "border", 2)
+  end
+  c:line(cx - R, cy, cx + R, cy, "border", 2)
+  c:line(cx, cy - R, cx, cy + R, "border", 2)
+  for i = 0, 71 do
+    local a = rad(i * 5)
+    local l = (i % 6 == 0) and R * 0.08 or R * 0.035
+    c:line(cx + cos(a) * (R - l), cy + sin(a) * (R - l), cx + cos(a) * R, cy + sin(a) * R, "border", 2)
+  end
+  c:circle(cx, cy, R, "dim", 3)
+  if R > 120 then
+    c:text(cx + R * 2 / FULL_DEG + 4, cy - 4, "2°", "dim", "small", "lb")
+    c:text(cx + R * 5 / FULL_DEG + 4, cy - 4, "5°", "dim", "small", "lb")
+  end
+end
+
+local function draw_surface(c, w, h, r, compact)
+  local wide = w >= h * 1.3 and not compact
+  local m = compact and 8 or 24
+  local R = wide and floor(math.min(h - 2 * m, w * 0.55) / 2) or floor((math.min(w, h) - 2 * m) / 2)
+  local cx = wide and m + R or w // 2
+  local cy = h // 2
+  local key = string.format("s%d,%d,%d", cx, cy, R)
+  if static.key ~= key then
+    static.key, static.blob = key, c:record(function(c) surface_static(c, cx, cy, R) end)
+  end
+  c:clear("bg")
+  c:replay(static.blob)
+  local colour = state_col(r)
+  -- target ring
+  c:circle(cx, cy, math.max(R * 0.07, R * LEVEL_DEG * 2 / FULL_DEG) + R * 0.06, r.level and "ok" or "dim", 3)
+  -- bubble (clamped inside the vial)
+  local br = math.max(10, R * 0.12)
+  local px, py = r.x / FULL_DEG * R, r.y / FULL_DEG * R
+  local d = sqrt(px * px + py * py)
+  if d > R - br then px, py = px * (R - br) / d, py * (R - br) / d end
+  bubble(c, cx + px, cy + py, br, colour)
+
+  if wide then
+    local x0 = cx + R + m * 2
+    local pw = w - x0 - m
+    local big = pw >= 420 and h >= 420
+    c:text(x0, m, "SURFACE" .. (st.mode == "auto" and " · AUTO" or ""), "dim", "small", "lt")
+    local ty = m + 34
+    c:text(x0, ty, fmt(r.tilt), colour, big and "huge" or "big", "lt")
+    ty = ty + (big and 150 or 72)
+    c:text(x0, ty, UNIT_NAME[st.units], "dim", "small", "lt")
+    ty = ty + 44
+    local tw = math.min(pw, 460)
+    for _, ax in ipairs{ { "X", r.x }, { "Y", r.y } } do
+      c:text(x0, ty + 22, ax[1], "dim", "title", "lm")
+      c:text(x0 + 40, ty + 22, fmt(ax[2], true), "text", "big", "lm")
+      ty = ty + 54
+      tube(c, x0, ty, tw, 34, ax[2], abs(ax[2]) < LEVEL_DEG and "ok" or (abs(ax[2]) < 2 and "warn" or "accent"))
+      ty = ty + 56
+    end
+    return x0
+  end
+  c:text(w - m, m, fmt(r.tilt), colour, compact and "title" or "big", "rt")
+end
+
+local function edge_static(c, cx, cy, R)
+  c:fill_circle(cx, cy, R, "surface")
+  for i = 0, 71 do
+    local a = rad(i * 5)
+    local long = i % 9 == 0
+    local l = long and R * 0.12 or ((i % 3 == 0) and R * 0.07 or R * 0.035)
+    c:line(cx + cos(a) * (R - l), cy + sin(a) * (R - l), cx + cos(a) * R, cy + sin(a) * R,
+           long and "dim" or "border", long and 3 or 2)
+  end
+  c:circle(cx, cy, R, "dim", 3)
+end
+
+local function draw_edge(c, w, h, r, compact)
+  local wide = w >= h * 1.3 and not compact
+  local m = compact and 8 or 24
+  local R = wide and floor(math.min(h - 2 * m, w * 0.55) / 2) or floor((math.min(w, h) - 2 * m) / 2)
+  local cx, cy = wide and m + R or w // 2, h // 2
+  local key = string.format("e%d,%d,%d", cx, cy, R)
+  if static.key ~= key then
+    static.key, static.blob = key, c:record(function(c) edge_static(c, cx, cy, R) end)
+  end
+  c:clear("bg")
+  c:replay(static.blob)
+  local colour = state_col(r)
+  -- The board's own reference line (0 when it is level), then the horizon,
+  -- which stays level with the world while the dial turns with the board.
+  local ra = rad(r.ref)
+  c:line(cx - cos(ra) * R * 0.6, cy + sin(ra) * R * 0.6, cx + cos(ra) * R * 0.6, cy - sin(ra) * R * 0.6, "border", 2)
+  local hx, hy = -r.uy, r.ux                -- perpendicular to up
+  c:line(cx - hx * R * 0.96, cy - hy * R * 0.96, cx + hx * R * 0.96, cy + hy * R * 0.96, colour, 5)
+  -- plumb bob: a triangle pointing at the ground
+  local dx, dy = -r.ux, -r.uy
+  local px, py = cx + dx * R * 0.84, cy + dy * R * 0.84
+  c:tri(px + dx * R * 0.1, py + dy * R * 0.1, px - hx * R * 0.05, py - hy * R * 0.05, px + hx * R * 0.05,
+        py + hy * R * 0.05, colour)
+  c:fill_circle(cx, cy, 7, colour)
+  if wide then
+    local x0 = cx + R + m * 2
+    local pw = w - x0 - m
+    local big = pw >= 420 and h >= 420
+    c:text(x0, m, "EDGE" .. (st.mode == "auto" and " · AUTO" or ""), "dim", "small", "lt")
+    local ty = m + 34
+    c:text(x0, ty, fmt(r.dev, true), colour, big and "huge" or "big", "lt")
+    ty = ty + (big and 150 or 72)
+    c:text(x0, ty, UNIT_NAME[st.units] .. string.format("  ·  against %d°", r.ref), "dim", "small", "lt")
+    ty = ty + 60
+    tube(c, x0, ty, math.min(pw, 460), 44, r.dev, colour)
+    return x0
+  end
+  -- Narrow: the reading inside the dial, over the horizon.
+  local ty = cy - R * 0.45
+  local font = R >= 200 and "huge" or (R > 90 and "big" or "title")
+  local bh = R >= 200 and 150 or (R > 90 and 76 or 36)
+  c:fill_rect(cx - R * 0.6, ty - bh / 2, R * 1.2, bh, "surface", 16)
+  c:text(cx, ty, fmt(r.dev, true), colour, font, "cm")
+end
+
+local function draw(c, w, h)
+  frames = frames + 1
+  local compact = h < 300 or w < 360
+  if st.err then
+    c:clear("bg")
+    c:text(w // 2, h // 2, st.err, "err", "body", "cm")
+    return
+  end
+  if g.n == 0 then c:clear("bg"); return end
+  if not st.hold then reading = compute() end
+  local r = reading
+  local fx
+  if r.mode == "surface" then fx = draw_surface(c, w, h, r, compact) else fx = draw_edge(c, w, h, r, compact) end
+  local m = compact and 8 or 24
+  if st.hold then
+    c:fill_rect(w - m - 96, h - m - 40, 96, 40, "warn", 20)
+    c:text(w - m - 48, h - m - 20, "HOLD", "bg", "title", "cm")
+  end
+  if fx and h >= 420 then
+    local line = string.format("|g| %.3f", info.g)
+    if info.temp then line = line .. string.format("  ·  %.1f °C", info.temp) end
+    if st.cal_x ~= 0 or st.cal_y ~= 0 or st.cal_e ~= 0 then line = line .. "  ·  zeroed" end
+    if st.beep then line = line .. "  ·  beep on" end
+    c:text(fx, h - m - 64, line, "dim", "small", "lb")
+    c:text(fx, h - m - 32, "C zero   X clear   U units   M mode", "dim", "small", "lb")
+    c:text(fx, h - m, "Space hold   B beep", "dim", "small", "lb")
+  end
+end
+
+-- ---- window --------------------------------------------------------------------------------------
 
 local win = ui.window{
   title = "Level",
-  ui.column{
-    ui.text{ s.bind.tilt, style = "display" },
-    ui.text{ s.bind.detail, style = "mono" },
-    ui.text{ s.bind.clock },
-    ui.text{ s.bind.wake, style = "dim", wrap = true },
-  },
+  ui.canvas{ id = "level", grow = 1, on_draw = draw },
 }
+local canvas = win:find("level")
+
+local function toast(t) ui.toast(t, 1500) end
+
+local function set_zero()
+  if st.err or g.n == 0 then return end
+  local r = compute()
+  if r.mode == "surface" then
+    st.cal_x, st.cal_y = st.cal_x + r.x, st.cal_y + r.y
+    kv.set("cal_x", st.cal_x); kv.set("cal_y", st.cal_y)
+  else
+    st.cal_e = st.cal_e + r.dev
+    kv.set("cal_e", st.cal_e)
+  end
+  toast("Zero set for " .. r.mode .. " mode")
+end
+
+local function clear_zero()
+  st.cal_x, st.cal_y, st.cal_e = 0, 0, 0
+  kv.set("cal_x", nil); kv.set("cal_y", nil); kv.set("cal_e", nil)
+  toast("Zero cleared")
+end
+
+local function cycle(list, cur)
+  for i, v in ipairs(list) do if v == cur then return list[i % #list + 1] end end
+  return list[1]
+end
+
+win:command{ id = "zero", title = "Set zero here", keys = "c", fn = set_zero }
+win:command{ id = "clear", title = "Clear the zero", keys = "x", fn = clear_zero }
+win:command{ id = "units", title = "Units: degrees / percent / mm per m", keys = "u", fn = function()
+  st.units = cycle({ "deg", "pct", "mmm" }, st.units); kv.set("units", st.units); toast(UNIT_NAME[st.units])
+end }
+win:command{ id = "mode", title = "Mode: auto / surface / edge", keys = "m", fn = function()
+  st.mode = cycle({ "auto", "surface", "edge" }, st.mode); kv.set("mode", st.mode); toast("Mode: " .. st.mode)
+end }
+win:command{ id = "hold", title = "Hold the reading", keys = "Space", fn = function()
+  st.hold = not st.hold
+  canvas:redraw()
+end }
+win:command{ id = "beep", title = "Beep when level", keys = "b", fn = function()
+  st.beep = not st.beep; kv.set("beep", st.beep); toast(st.beep and "Beep when level: on" or "Beep: off")
+end }
+
+-- ---- loop ------------------------------------------------------------------------------------------
+
+local was_level, last_beep = false, 0
+local function beep_check()
+  local r = reading
+  if not (st.beep and r and r.level ~= nil) or st.hold then was_level = false; return end
+  local now = timer.now()
+  if r.level and not was_level and now - last_beep > 1000 then
+    last_beep = now
+    pcall(audio.tone, 1320, 70, { category = "alert", volume = 60 })
+  end
+  was_level = r.level
+end
+
+local lock
+local function keep_screen(on)
+  if on and not lock then lock = power.lock("screen")
+  elseif not on and lock then power.unlock(lock); lock = nil end
+end
+
+-- One sample per display frame while the Level is on screen (canvas:animate
+-- redraws after it); nothing runs off screen.
+canvas:animate(function(c, dt)
+  sample(dt)
+  beep_check()
+end)
+
+timer.every(1000, function()
+  rot180 = ui.rotation() == 180
+  local cls = sys.app().class
+  keep_screen(cls == "focused" or cls == "visible")
+  local r = imu.read()
+  if r then info.g, info.temp = r.g, r.temp end
+end)
+
+function on_suspend() keep_screen(false) end
+function on_resume() keep_screen(true) end
+
+-- ---- self-check ------------------------------------------------------------------------------------
 
 local function selfcheck()
   return check.run{
@@ -77,6 +414,18 @@ local function selfcheck()
         local ok, msg = check.refused("aren't offered", imu.on, "tap", function() end)
         return ok and "PASS" or "FAIL", ok and "imu.on refused (INT would cut power)" or msg
       end },
+    { "level_canvas", function()
+        -- Run as a launch command, this can come before the first layout.
+        local t0 = timer.now()
+        while canvas:size() == 0 and timer.now() - t0 < 2000 do timer.sleep(50) end
+        local w, h = canvas:size()
+        local f0, s0, t1 = frames, samples, timer.now()
+        timer.sleep(1000)
+        local dt = (timer.now() - t1) / 1000
+        local ok = w > 0 and h > 0 and samples - s0 >= 15 and frames - f0 >= 15
+        return ok and "PASS" or "FAIL", string.format("%dx%d canvas (after %d ms), %d samples and %d frames in %.1f s, %s mode",
+                                                     w, h, t1 - t0, samples - s0, frames - f0, dt, reading.mode or "?")
+      end },
     { "rtc_sane", function()
         local t, err = rtc.time()
         if not t then return "FAIL", err end
@@ -108,10 +457,7 @@ function on_command(id)
   if id == "selfcheck" then selfcheck() end
 end
 
--- First readings last: IMU and RTC reads wait for the port worker, and a
--- launch command (selfcheck) needs on_command defined before the main chunk
--- first waits.
-timer.every(100, update)
-timer.every(1000, update_clock)
-update()
-update_clock()
+-- First readings last: IMU reads wait for the port worker, and a launch
+-- command (selfcheck) needs on_command defined before the main chunk first waits.
+keep_screen(true)
+sample()

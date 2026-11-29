@@ -21,9 +21,12 @@ local LEVEL_DEG = 0.25            -- "level" (green, beep) within this
 local FULL_DEG = 10               -- bullseye full scale
 local TUBE_DEG = 8                -- tube vial full scale
 
+local DAMP_MODES = { fast = 0.05, balanced = 0.134, steady = 0.35 }
 local st = {
   mode = kv.get("mode", "auto"),          -- auto | surface | edge
   units = kv.get("units", "deg"),         -- deg | pct | mmm
+  damp = kv.get("damp", "balanced"),      -- fast | balanced | steady
+  raw_hud = false,
   beep = kv.get("beep", false),
   cal_x = kv.get("cal_x", 0), cal_y = kv.get("cal_y", 0), cal_e = kv.get("cal_e", 0),
   hold = false,
@@ -52,7 +55,8 @@ local function sample(dt)
   if rot180 then sx, sy = -sx, -sy end
   if g.n == 0 then g.x, g.y, g.z = sx, sy, sz
   else
-    local a = 1 - math.exp(-(dt or 0.033) / TAU)
+    local tau = DAMP_MODES[st.damp] or TAU
+    local a = 1 - math.exp(-(dt or 0.033) / tau)
     g.x, g.y, g.z = g.x + a * (sx - g.x), g.y + a * (sy - g.y), g.z + a * (sz - g.z)
   end
   g.n = g.n + 1
@@ -283,11 +287,15 @@ local function draw(c, w, h)
   if fx and h >= 420 then
     local line = string.format("|g| %.3f", info.g)
     if info.temp then line = line .. string.format("  ·  %.1f °C", info.temp) end
+    if st.damp ~= "balanced" then line = line .. "  ·  " .. st.damp end
     if st.cal_x ~= 0 or st.cal_y ~= 0 or st.cal_e ~= 0 then line = line .. "  ·  zeroed" end
     if st.beep then line = line .. "  ·  beep on" end
     c:text(fx, h - m - 64, line, "dim", "small", "lb")
-    c:text(fx, h - m - 32, "C zero   X clear   U units   M mode", "dim", "small", "lb")
-    c:text(fx, h - m, "Space hold   B beep", "dim", "small", "lb")
+    if st.raw_hud then
+      c:text(fx, h - m - 96, string.format("X %+.3f  Y %+.3f  Z %+.3f g", g.x, g.y, g.z), "accent", "mono", "lb")
+    end
+    c:text(fx, h - m - 32, "C zero   X clear   U units   M mode   D damp", "dim", "small", "lb")
+    c:text(fx, h - m, "Space/tap hold   B beep   I raw IMU", "dim", "small", "lb")
   end
 end
 
@@ -295,7 +303,10 @@ end
 
 local win = ui.window{
   title = "Level",
-  ui.canvas{ id = "level", grow = 1, on_draw = draw },
+  ui.canvas{ id = "level", grow = 1, on_draw = draw, on_press = function()
+    st.hold = not st.hold
+    canvas:redraw()
+  end },
 }
 local canvas = win:find("level")
 
@@ -339,6 +350,12 @@ win:command{ id = "hold", title = "Hold the reading", keys = "Space", fn = funct
 end }
 win:command{ id = "beep", title = "Beep when level", keys = "b", fn = function()
   st.beep = not st.beep; kv.set("beep", st.beep); toast(st.beep and "Beep when level: on" or "Beep: off")
+end }
+win:command{ id = "damp", title = "Damping: fast / balanced / steady", keys = "d", fn = function()
+  st.damp = cycle({ "fast", "balanced", "steady" }, st.damp); kv.set("damp", st.damp); toast("Damping: " .. st.damp)
+end }
+win:command{ id = "raw", title = "Toggle raw 3-axis IMU readout", keys = "i", fn = function()
+  st.raw_hud = not st.raw_hud; canvas:redraw()
 end }
 
 -- ---- loop ------------------------------------------------------------------------------------------

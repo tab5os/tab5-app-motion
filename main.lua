@@ -1,8 +1,11 @@
 -- Level: a bubble level (lying flat) and an inclinometer (standing on an
--- edge), drawn on a ui.canvas from the IMU at 30 Hz.
+-- edge), drawn on a ui.canvas from the IMU, one sample per display frame
+-- while the reading moves. Once it has been still for a second the canvas
+-- stops animating and a 250 ms check wakes it when the board moves again.
 --
--- Keys: C set zero here, X clear the zero, U units (° / % / mm/m), M mode
--- (auto / surface / edge), Space hold the reading, B beep when level.
+-- Keys (also in Ctrl+Space and the hold-Alt overlay): C set zero here,
+-- X clear the zero, U units (° / % / mm/m), M mode (auto / surface / edge),
+-- D damping, Space or a tap holds the reading, B beep when level, I raw IMU.
 local ui    = require "tb.ui"
 local imu   = require "tb.imu"
 local rtc   = require "tb.rtc"
@@ -190,7 +193,7 @@ local function draw_surface(c, w, h, r, compact)
     local x0 = cx + R + m * 2
     local pw = w - x0 - m
     local big = pw >= 420 and h >= 420
-    c:text(x0, m, "SURFACE" .. (st.mode == "auto" and " · AUTO" or ""), "dim", "small", "lt")
+    c:text(x0, m, "Surface" .. (st.mode == "auto" and " · auto" or ""), "dim", "small", "lt")
     local ty = m + 34
     c:text(x0, ty, fmt(r.tilt), colour, big and "huge" or "big", "lt")
     ty = ty + (big and 150 or 72)
@@ -207,6 +210,10 @@ local function draw_surface(c, w, h, r, compact)
     return x0
   end
   c:text(w - m, m, fmt(r.tilt), colour, compact and "title" or "big", "rt")
+  if not compact then
+    c:text(m, m, "Surface" .. (st.mode == "auto" and " · auto" or ""), "dim", "small", "lt")
+    c:text(w - m, m + 76, "X " .. fmt(r.x, true) .. "   Y " .. fmt(r.y, true), "dim", "small", "rt")
+  end
 end
 
 local function edge_static(c, cx, cy, R)
@@ -249,7 +256,7 @@ local function draw_edge(c, w, h, r, compact)
     local x0 = cx + R + m * 2
     local pw = w - x0 - m
     local big = pw >= 420 and h >= 420
-    c:text(x0, m, "EDGE" .. (st.mode == "auto" and " · AUTO" or ""), "dim", "small", "lt")
+    c:text(x0, m, "Edge" .. (st.mode == "auto" and " · auto" or ""), "dim", "small", "lt")
     local ty = m + 34
     c:text(x0, ty, fmt(r.dev, true), colour, big and "huge" or "big", "lt")
     ty = ty + (big and 150 or 72)
@@ -260,10 +267,15 @@ local function draw_edge(c, w, h, r, compact)
   end
   -- Narrow: the reading inside the dial, over the horizon.
   local ty = cy - R * 0.45
-  local font = R >= 200 and "huge" or (R > 90 and "big" or "title")
-  local bh = R >= 200 and 150 or (R > 90 and 76 or 36)
+  -- "huge" digits are ~75 px each: only when "+12.3°" fits inside the dial.
+  local font = R >= 420 and "huge" or (R > 90 and "big" or "title")
+  local bh = R >= 420 and 150 or (R > 90 and 76 or 36)
   c:fill_rect(cx - R * 0.6, ty - bh / 2, R * 1.2, bh, "surface", 16)
   c:text(cx, ty, fmt(r.dev, true), colour, font, "cm")
+  if not compact then
+    c:text(m, m, "Edge" .. (st.mode == "auto" and " · auto" or ""), "dim", "small", "lt")
+    c:text(w - m, m, string.format("against %d°", r.ref), "dim", "small", "rt")
+  end
 end
 
 local function draw(c, w, h)
@@ -290,25 +302,23 @@ local function draw(c, w, h)
     if st.damp ~= "balanced" then line = line .. "  ·  " .. st.damp end
     if st.cal_x ~= 0 or st.cal_y ~= 0 or st.cal_e ~= 0 then line = line .. "  ·  zeroed" end
     if st.beep then line = line .. "  ·  beep on" end
-    c:text(fx, h - m - 64, line, "dim", "small", "lb")
+    c:text(fx, h - m, line, "dim", "small", "lb")
     if st.raw_hud then
-      c:text(fx, h - m - 96, string.format("X %+.3f  Y %+.3f  Z %+.3f g", g.x, g.y, g.z), "accent", "mono", "lb")
+      c:text(fx, h - m - 36, string.format("X %+.3f  Y %+.3f  Z %+.3f g", g.x, g.y, g.z), "accent", "mono", "lb")
     end
-    c:text(fx, h - m - 32, "C zero   X clear   U units   M mode   D damp", "dim", "small", "lb")
-    c:text(fx, h - m, "Space/tap hold   B beep   I raw IMU", "dim", "small", "lb")
+  elseif st.raw_hud and not compact then
+    c:text(m, h - m, string.format("X %+.3f  Y %+.3f  Z %+.3f g", g.x, g.y, g.z), "accent", "mono", "lb")
   end
 end
 
 -- ---- window --------------------------------------------------------------------------------------
 
+local canvas, set_hold   -- forward
 local win = ui.window{
   title = "Level",
-  ui.canvas{ id = "level", grow = 1, on_draw = draw, on_press = function()
-    st.hold = not st.hold
-    canvas:redraw()
-  end },
+  ui.canvas{ id = "level", grow = 1, on_draw = draw, on_press = function() set_hold(not st.hold) end },
 }
-local canvas = win:find("level")
+canvas = win:find("level")
 
 local function toast(t) ui.toast(t, 1500) end
 
@@ -340,21 +350,20 @@ win:command{ id = "zero", title = "Set zero here", keys = "c", fn = set_zero }
 win:command{ id = "clear", title = "Clear the zero", keys = "x", fn = clear_zero }
 win:command{ id = "units", title = "Units: degrees / percent / mm per m", keys = "u", fn = function()
   st.units = cycle({ "deg", "pct", "mmm" }, st.units); kv.set("units", st.units); toast(UNIT_NAME[st.units])
+  canvas:redraw()
 end }
 win:command{ id = "mode", title = "Mode: auto / surface / edge", keys = "m", fn = function()
   st.mode = cycle({ "auto", "surface", "edge" }, st.mode); kv.set("mode", st.mode); toast("Mode: " .. st.mode)
-end }
-win:command{ id = "hold", title = "Hold the reading", keys = "Space", fn = function()
-  st.hold = not st.hold
   canvas:redraw()
 end }
+win:command{ id = "hold", title = "Hold the reading", keys = "Space", fn = function() set_hold(not st.hold) end }
 win:command{ id = "beep", title = "Beep when level", keys = "b", fn = function()
   st.beep = not st.beep; kv.set("beep", st.beep); toast(st.beep and "Beep when level: on" or "Beep: off")
 end }
 win:command{ id = "damp", title = "Damping: fast / balanced / steady", keys = "d", fn = function()
   st.damp = cycle({ "fast", "balanced", "steady" }, st.damp); kv.set("damp", st.damp); toast("Damping: " .. st.damp)
 end }
-win:command{ id = "raw", title = "Toggle raw 3-axis IMU readout", keys = "i", fn = function()
+win:command{ id = "raw", title = "Raw 3-axis IMU readout", keys = "i", fn = function()
   st.raw_hud = not st.raw_hud; canvas:redraw()
 end }
 
@@ -378,23 +387,68 @@ local function keep_screen(on)
   elseif not on and lock then power.unlock(lock); lock = nil end
 end
 
--- One sample per display frame while the Level is on screen (canvas:animate
--- redraws after it); nothing runs off screen.
-canvas:animate(function(c, dt)
+-- One sample per display frame while the reading moves (canvas:animate
+-- redraws after it; nothing runs off screen). When what is drawn hasn't
+-- changed for a second, the animation stops; the 250 ms check below starts it
+-- again when the board moves. A held reading doesn't animate.
+local STILL_MS = 1000
+local still_since, shown_key = 0, nil
+local keep_until = 0              -- the self-check keeps it animating
+
+local function step(c, dt)
   sample(dt)
   beep_check()
+  if st.hold or g.n == 0 then return end
+  local r = compute()
+  local key = r.mode == "surface" and string.format("s%.2f,%.2f", r.x, r.y) or string.format("e%.2f,%d", r.dev, r.ref)
+  local now = timer.now()
+  if key ~= shown_key then shown_key, still_since = key, now
+  elseif now - still_since >= STILL_MS and now >= keep_until then
+    return false
+  end
+end
+
+local function wake()
+  if st.hold or canvas:animating() then return end
+  still_since, shown_key = timer.now(), nil
+  canvas:animate(step)
+end
+
+set_hold = function(h)
+  st.hold = h
+  if h then canvas:animate(nil) else wake() end
+  canvas:redraw()
+end
+
+local visible, tick = true, 0
+timer.every(250, function()
+  tick = tick + 1
+  if tick % 4 == 0 then
+    rot180 = ui.rotation() == 180
+    local cls = sys.app().class
+    visible = cls == "focused" or cls == "visible"
+    keep_screen(visible)
+    local r = imu.read()
+    if r and (abs(r.g - info.g) >= 0.0005 or r.temp ~= info.temp) then
+      info.g, info.temp = r.g, r.temp
+      canvas:redraw()
+    end
+  end
+  if not visible or st.hold or canvas:animating() then return end
+  -- Moved? The raw reading against the filtered one (in screen axes), more
+  -- than ~0.15°.
+  local x, y, z = imu.accel()
+  if not x then
+    if not st.err then st.err = "IMU: " .. tostring(y); canvas:redraw() end
+    return
+  end
+  local sx, sy, sz = y, -x, -z
+  if rot180 then sx, sy = -sx, -sy end
+  if abs(sx - g.x) + abs(sy - g.y) + abs(sz - g.z) > 0.0025 or st.err then wake() end
 end)
 
-timer.every(1000, function()
-  rot180 = ui.rotation() == 180
-  local cls = sys.app().class
-  keep_screen(cls == "focused" or cls == "visible")
-  local r = imu.read()
-  if r then info.g, info.temp = r.g, r.temp end
-end)
-
-function on_suspend() keep_screen(false) end
-function on_resume() keep_screen(true) end
+function on_suspend() keep_screen(false); canvas:animate(nil) end
+function on_resume() keep_screen(true); visible = true; wake() end
 
 -- ---- self-check ------------------------------------------------------------------------------------
 
@@ -436,6 +490,8 @@ local function selfcheck()
         local t0 = timer.now()
         while canvas:size() == 0 and timer.now() - t0 < 2000 do timer.sleep(50) end
         local w, h = canvas:size()
+        keep_until = timer.now() + 1500
+        wake()
         local f0, s0, t1 = frames, samples, timer.now()
         timer.sleep(1000)
         local dt = (timer.now() - t1) / 1000
@@ -478,3 +534,4 @@ end
 -- command (selfcheck) needs on_command defined before the main chunk first waits.
 keep_screen(true)
 sample()
+wake()

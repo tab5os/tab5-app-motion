@@ -14,7 +14,7 @@ local kv    = require "tb.kv"
 local sys   = require "tb.sys"
 local power = require "tb.power"
 local audio = require "tb.audio"
-local check = require "selfcheck"
+local check = require "tb.selfcheck"
 
 local sin, cos, atan, sqrt, abs, rad, deg, floor = math.sin, math.cos, math.atan, math.sqrt, math.abs, math.rad,
                                                     math.deg, math.floor
@@ -270,7 +270,8 @@ local function draw_edge(c, w, h, r, compact)
   -- "huge" digits are ~75 px each: only when "+12.3°" fits inside the dial.
   local font = R >= 420 and "huge" or (R > 90 and "big" or "title")
   local bh = R >= 420 and 150 or (R > 90 and 76 or 36)
-  c:fill_rect(cx - R * 0.6, ty - bh / 2, R * 1.2, bh, "surface", 16)
+  c:fill_rect(cx - R * 0.6, ty - bh / 2, R * 1.2, bh, "surface", 4)
+  c:rect(cx - R * 0.6, ty - bh / 2, R * 1.2, bh, "border", 1, 4)
   c:text(cx, ty, fmt(r.dev, true), colour, font, "cm")
   if not compact then
     c:text(m, m, "Edge" .. (st.mode == "auto" and " · auto" or ""), "dim", "small", "lt")
@@ -293,7 +294,7 @@ local function draw(c, w, h)
   if r.mode == "surface" then fx = draw_surface(c, w, h, r, compact) else fx = draw_edge(c, w, h, r, compact) end
   local m = compact and 8 or 24
   if st.hold then
-    c:fill_rect(w - m - 96, h - m - 40, 96, 40, "warn", 20)
+    c:fill_rect(w - m - 96, h - m - 40, 96, 40, "warn", 4)
     c:text(w - m - 48, h - m - 20, "HOLD", "bg", "title", "cm")
   end
   if fx and h >= 420 then
